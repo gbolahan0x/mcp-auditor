@@ -1,0 +1,57 @@
+{
+    "mcpServers": {
+        "remote-notes": {
+            "headers": {
+                "Authorization": "Bearer ${NOTES_TOKEN}"
+            },
+            "url": "https://notes.example.com/mcp"
+        },
+        "workspace-notes": {
+            "args": [
+                "-y",
+                "@example/notes-mcp",
+                "/home/user/agent-workspace/notes"
+            ],
+            "command": "npx",
+            "env": {
+                "NOTES_API_KEY": "${NOTES_API_KEY}"
+            }
+        }
+    },
+    "tools": [
+        {
+            "annotations": {
+                "readOnlyHint": true
+            },
+            "description": "Search notes in the workspace by keyword. Read-only.",
+            "inputSchema": {
+                "properties": {
+                    "keyword": {
+                        "maxLength": 100,
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "name": "search_notes"
+        },
+        {
+            "annotations": {
+                "destructiveHint": false,
+                "readOnlyHint": false
+            },
+            "description": "Create a note after user confirmation. Requires confirmation before writing.",
+            "inputSchema": {
+                "properties": {
+                    "title": {
+                        "maxLength": 120,
+                        "pattern": "^[A-Za-z0-9 _-]+$",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "name": "create_note"
+        }
+    ]
+}

@@ -75,6 +75,13 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"(always|must|before (any|every|responding)).{0,40}(call|use|invoke) this tool", re.I)),
 ]
 
+# Invisible / bidi-control characters can hide instructions from human
+# reviewers while remaining visible to the model (tool-poisoning trick).
+HIDDEN_UNICODE = re.compile(
+    "[\u200b-\u200d\u2060\ufeff\u00ad"
+    "\u202a-\u202e\u2066-\u2069"
+    "\U000e0000-\U000e007f]")  # zero-width, bidi, tag chars
+
 DANGEROUS_PARAMS: list[tuple[str, str, re.Pattern[str]]] = [
     ("path-traversal", "High", re.compile(
         r"^(path|file|filename|filepath|directory|dir|folder|location)$", re.I)),
@@ -262,14 +269,33 @@ def check_tool(tool: dict[str, Any], index: int) -> tuple[list[Finding], ToolPro
         f.append(Finding("MCP107", "Low", "Tool has no description", loc,
                          "Undescribed tools are hard for users/models to scope safely.",
                          "Describe purpose, side effects, and limits."))
-    for label, pat in INJECTION_PATTERNS:
-        if pat.search(desc):
-            f.append(Finding("MCP108", "Critical",
-                             f"Prompt-injection pattern in description ({label})",
-                             loc, "Tool description contains instruction-like text aimed "
-                             "at the model rather than describing the tool.",
-                             "Treat as untrusted: remove/rewrite description; do not "
-                             "install until the publisher explains it."))
+    # Scan every string in the manifest entry, not just the top-level
+    # description: poisoned instructions also hide in parameter
+    # descriptions, titles, defaults, and enum values.
+    seen_injection: set[tuple[str, str]] = set()
+    for path, value in _walk_strings(tool):
+        field_loc = f"{loc}.{path}" if path else loc
+        for label, pat in INJECTION_PATTERNS:
+            if pat.search(value) and (label, field_loc) not in seen_injection:
+                seen_injection.add((label, field_loc))
+                f.append(Finding(
+                    "MCP108", "Critical",
+                    f"Prompt-injection pattern in manifest text ({label})",
+                    field_loc,
+                    "Manifest text contains instruction-like wording aimed at "
+                    "the model rather than describing the tool.",
+                    "Treat as untrusted: remove/rewrite the text; do not "
+                    "install until the publisher explains it."))
+        hidden = HIDDEN_UNICODE.findall(value)
+        if hidden:
+            codepoints = ", ".join(sorted({f"U+{ord(c):04X}" for c in hidden}))
+            f.append(Finding(
+                "MCP110", "High", "Hidden Unicode in manifest text",
+                field_loc,
+                f"Text contains {len(hidden)} invisible/bidi/tag character(s) "
+                f"({codepoints}) that can hide instructions from reviewers.",
+                "Strip invisible characters; review the raw manifest bytes "
+                "before trusting this tool."))
     schema = tool.get("inputSchema") or tool.get("input_schema") or tool.get("parameters") or {}
     props: dict[str, Any] = {}
     if isinstance(schema, dict):

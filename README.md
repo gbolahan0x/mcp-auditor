@@ -116,8 +116,9 @@ write tool) reports `Critical=0 High=0 Medium=1 Low=1` and exits 0.
 | MCP105 | High | Mutating tool with no confirmation hint |
 | MCP106 | High | `readOnlyHint` contradicts description |
 | MCP107 | Low | Tool with no description |
-| MCP108 | Critical | Prompt-injection pattern in tool description |
+| MCP108 | Critical | Prompt-injection pattern in manifest text (description, parameter docs, defaults, …) |
 | MCP109 | Medium–Critical | Dangerous free-form parameter (`path`, `url`, `command`, …) |
+| MCP110 | High | Hidden Unicode (zero-width/bidi/tag chars) in manifest text |
 | MCP201 | Critical | Chain: data access + exec |
 | MCP202 | High | Chain: read + network egress (exfiltration) |
 | MCP203 | High | Chain: write + network |

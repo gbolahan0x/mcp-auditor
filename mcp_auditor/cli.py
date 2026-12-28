@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import __version__
 from .checks import SEVERITIES, SEV_RANK, Report, audit
+from .sarif import render_sarif
 
 
 def render_text(reports: list[Report]) -> str:
@@ -37,7 +38,10 @@ def main(argv: list[str] | None = None) -> int:
         prog="mcp-auditor",
         description="Static, deterministic audit of MCP server configs and tool manifests.")
     p.add_argument("files", nargs="+", help="JSON config/manifest files ('-' for stdin)")
-    p.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    fmt.add_argument("--sarif", action="store_true",
+                     help="emit SARIF 2.1.0 (for GitHub code scanning) instead of text")
     p.add_argument("--fail-on", choices=SEVERITIES + ["never"], default="High",
                    help="minimum severity that makes the exit code 1 (default: High)")
     p.add_argument("--version", action="version", version=f"mcp-auditor {__version__}")
@@ -53,7 +57,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         reports.append(audit(data, source=name))
 
-    if args.json:
+    if args.sarif:
+        print(json.dumps(render_sarif(reports), indent=2))
+    elif args.json:
         print(json.dumps([r.to_dict() for r in reports], indent=2))
     else:
         print(render_text(reports), end="")

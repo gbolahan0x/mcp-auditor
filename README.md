@@ -44,6 +44,7 @@ Requires Python 3.10+. No dependencies.
 ```bash
 mcp-auditor config.json                  # human-readable report
 mcp-auditor --json config.json           # machine-readable report
+mcp-auditor --sarif config.json > mcp-auditor.sarif  # GitHub code scanning
 mcp-auditor a.json b.json                # multiple files
 cat tools.json | mcp-auditor -           # stdin
 mcp-auditor --fail-on Medium config.json # stricter CI gate
@@ -132,9 +133,17 @@ and a concrete fix.
 python3 -m unittest discover -s tests -v
 ```
 
+SARIF output (`--sarif`) emits SARIF 2.1.0 with one rule per check ID,
+severity mapped to SARIF levels (Critical/High → `error`, Medium →
+`warning`, Low → `note`), a `security-severity` score per rule, the audited
+file as the artifact location, the finding location (e.g.
+`mcpServers.everything.env.OPENAI_API_KEY`) as a logical location, and a
+stable SHA-256 fingerprint per finding so code scanning can track findings
+across runs. Upload it with `github/codeql-action/upload-sarif` in CI; the
+exit code still follows `--fail-on`.
+
 ## Roadmap
 
-- SARIF output for GitHub code scanning
 - Live `tools/list` fetch from a running server (opt-in, authorized only)
 - Per-server allowlist/policy file (expected tools, paths, hosts)
 - More injection-pattern coverage + false-positive tuning on real manifests

@@ -1,7 +1,9 @@
 """Deterministic checks. No network, no model calls, stdlib only."""
 from __future__ import annotations
 
+import ipaddress
 import re
+from urllib.parse import parse_qsl, urlparse
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
@@ -338,6 +340,237 @@ def check_chains(profiles: list[ToolProfile]) -> list[Finding]:
     return f
 
 
+# --- auth / command / SSRF / token-scope rules (MCP010-MCP015) ---------------
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+_CREDENTIAL_PARAMS = {"token", "accesstoken", "refreshtoken", "idtoken", "apikey", "api_key", "secret", "clientsecret", "password", "passwd", "auth", "authorization", "key", "session", "sig", "signature"}
+
+
+def _norm_key(key: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _walk(obj: Any):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield key, value
+            yield from _walk(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _walk(value)
+
+
+def _strings(obj: Any):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _strings(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _strings(value)
+
+
+def _as_bool(value: Any):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "on", "1", "enabled"}:
+            return True
+        if lowered in {"false", "no", "off", "0", "disabled", "none"}:
+            return False
+    return None
+
+
+def _settings(obj: Any) -> dict[str, list[Any]]:
+    settings: dict[str, list[Any]] = {}
+    for key, value in _walk(obj):
+        settings.setdefault(_norm_key(key), []).append(value)
+    args = obj.get("args") if isinstance(obj, dict) else None
+    if isinstance(args, list):
+        for index, arg in enumerate(args):
+            if not isinstance(arg, str) or not arg.startswith("--"):
+                continue
+            flag, sep, inline = arg[2:].partition("=")
+            if sep:
+                value: Any = inline
+            elif index + 1 < len(args) and not str(args[index + 1]).startswith("--"):
+                value = args[index + 1]
+            else:
+                value = True
+            settings.setdefault(_norm_key(flag), []).append(value)
+    return settings
+
+
+def _credential_in_url(loc: str, obj: Any) -> Finding | None:
+    hits: set[str] = set()
+    for text in _strings(obj):
+        for raw in _URL_RE.findall(text):
+            parsed = urlparse(raw.rstrip(").,;]"))
+            params = sorted({k for k, _ in parse_qsl(parsed.query) if _norm_key(k) in _CREDENTIAL_PARAMS})
+            if parsed.username or parsed.password or params:
+                hits.add(f"{parsed.hostname or 'url'} ({', '.join(params or ['userinfo'])})")
+    if not hits:
+        return None
+    return Finding("MCP010", "High", "Credential embedded in URL", loc,
+                   f"Credential material travels in the URL for {sorted(hits)}; URLs are "
+                   "logged by proxies, servers and clients, and leak via history/Referer.",
+                   "Move the credential to an Authorization header sourced from an "
+                   "environment variable or secret store, and rotate it if it was real.")
+
+
+def _auth_disabled(loc: str, settings: dict[str, list[Any]]) -> Finding | None:
+    hits: set[str] = set()
+    for key in ("authenabled", "authenticationenabled", "oauthenabled", "requireauth", "authrequired", "authenticationrequired"):
+        if any(_as_bool(v) is False for v in settings.get(key, [])):
+            hits.add(key)
+    for key in ("allowanonymous", "anonymousaccess", "noauth", "authdisabled", "disableauth", "authbypass", "skipauth"):
+        if any(_as_bool(v) is True for v in settings.get(key, [])):
+            hits.add(key)
+    for key in ("auth", "authentication", "oauth", "authmode", "authmethod"):
+        if any(isinstance(v, str) and v.strip().lower() in {"none", "disabled", "off", "anonymous", "false", "no"} for v in settings.get(key, [])):
+            hits.add(key)
+    if not hits:
+        return None
+    return Finding("MCP011", "High", "Authentication explicitly disabled", loc,
+                   f"Settings {sorted(hits)} turn authentication off or allow anonymous "
+                   "access, so anyone who can reach the server can call its tools.",
+                   "Require authentication (OAuth/bearer) and remove anonymous-access "
+                   "flags; bind to loopback only for local development.")
+
+
+def _token_passthrough(loc: str, settings: dict[str, list[Any]]) -> Finding | None:
+    markers = ("tokenpassthrough", "passthroughtoken", "forwardauthorization", "forwardauthheader", "forwardaccesstoken", "forwardbearertoken")
+    hits = {key for key, values in settings.items() if any(m in key for m in markers) and any(_as_bool(v) is not False for v in values)}
+    if not hits:
+        return None
+    return Finding("MCP015", "High", "Token passthrough / auth forwarding", loc,
+                   f"Settings {sorted(hits)} forward the caller's token downstream. "
+                   "Passthrough breaks audience validation and lets a downstream "
+                   "service replay the token against the MCP server.",
+                   "Exchange the inbound token for a downstream-scoped token "
+                   "(OAuth token exchange) instead of forwarding it verbatim.")
+
+
+_COMMAND_PATTERNS = [
+    ("download-and-execute", r"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b", True),
+    ("download-and-execute", r"<\(\s*(curl|wget)\b", True),
+    ("decode-and-execute", r"base64\s+(-d|--decode)\b[^|]*\|\s*(ba|z)?sh\b", True),
+    ("destructive rm", r"\brm\s+(?:-[a-zA-Z]+\s+)+(/|~|\.\.|\*)(\s|$)", True),
+    ("privilege escalation (sudo)", r"(^|\s)sudo\s", False),
+    ("world-writable chmod", r"\bchmod\s+(-R\s+)?(777|a\+rwx)\b", False),
+    ("eval of supplied code", r"\beval\s*\(", False),
+]
+
+
+def _dangerous_command(loc: str, cfg: dict[str, Any]) -> Finding | None:
+    command = str(cfg.get("command", ""))
+    raw_args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    args = [str(a) for a in raw_args]
+    joined = " ".join([command] + args)
+    hits: set[str] = set()
+    critical = False
+    for label, pattern, is_critical in _COMMAND_PATTERNS:
+        if re.search(pattern, joined):
+            hits.add(label)
+            critical = critical or is_critical
+    base = command.lower().replace(chr(92), "/").split("/")[-1].removesuffix(".exe")
+    if base in {"python", "python3", "node", "ruby", "perl", "php", "powershell", "pwsh"} and any(a.lower() in {"-c", "-e", "--eval", "-enc", "-encodedcommand"} for a in args):
+        hits.add(f"inline {base} code")
+    env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    for key, value in env.items():
+        upper = str(key).upper()
+        if upper in {"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONSTARTUP"}:
+            hits.add(f"loader env {upper}")
+        if upper == "NODE_OPTIONS" and re.search(r"--require|(^|\s)-r(\s|=)", str(value)):
+            hits.add("loader env NODE_OPTIONS")
+    if not hits:
+        return None
+    return Finding("MCP012", "Critical" if critical else "High", "Dangerous command in launch args", loc,
+                   f"Launch command/args contain {sorted(hits)}. Whoever can edit or "
+                   "inject into this config gets immediate code execution as the user.",
+                   "Launch a pinned, installed package/binary with fixed args; never "
+                   "pipe downloads to a shell or pass inline interpreter code.")
+
+
+_METADATA_HOSTS = {"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "metadata.google.internal", "metadata"}
+_PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10")]
+
+
+def _ssrf(loc: str, obj: Any, settings: dict[str, list[Any]]) -> Finding | None:
+    metadata: set[str] = set()
+    private: set[str] = set()
+    for text in _strings(obj):
+        for raw in _URL_RE.findall(text):
+            host = (urlparse(raw.rstrip(").,;]")).hostname or "").lower()
+            if not host or host in {"localhost", "127.0.0.1", "::1"}:
+                continue
+            if host in _METADATA_HOSTS:
+                metadata.add(host)
+                continue
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                if host.endswith((".internal", ".local", ".lan", ".intranet", ".corp")):
+                    private.add(host)
+            else:
+                if any(ip.version == net.version and ip in net for net in _PRIVATE_NETS):
+                    private.add(host)
+    switches = {key for key, values in settings.items() if (key.startswith(("allowprivate", "allowinternal", "allowssrf", "allowmetadata")) and any(_as_bool(v) is True for v in values)) or (key in {"ssrfprotection", "blockprivate", "blockprivatenetworks", "validateurls", "urlvalidation"} and any(_as_bool(v) is False for v in values))}
+    if not (metadata or private or switches):
+        return None
+    severity = "Critical" if metadata else "High" if switches else "Medium"
+    detail = []
+    if metadata:
+        detail.append(f"cloud metadata endpoint(s) {sorted(metadata)}")
+    if private:
+        detail.append(f"private/internal host(s) {sorted(private)}")
+    if switches:
+        detail.append(f"SSRF guard disabled by {sorted(switches)}")
+    return Finding("MCP013", severity, "SSRF-prone endpoint or disabled SSRF guard", loc,
+                   "Configuration references " + "; ".join(detail) + ". A tool that "
+                   "fetches URLs can be steered to internal services/metadata.",
+                   "Allowlist public hosts, resolve and block private/link-local "
+                   "ranges (including redirects), and never expose metadata IPs.")
+
+
+_BROAD_SCOPES = {"*", "*:*", "admin", "administrator", "all", "full", "full_access", "full-access", "read_write", "read-write", "repo", "delete_repo", "admin:org", "site_admin", "https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/cloud-platform", "https://mail.google.com/"}
+
+
+def _broad_scopes(loc: str, settings: dict[str, list[Any]]) -> Finding | None:
+    hits: set[str] = set()
+    for key, values in settings.items():
+        if "scope" not in key and key not in {"permissions", "oauthpermissions", "grants"}:
+            continue
+        for value in values:
+            for token in re.split(r"[\s,;]+", " ".join(_strings(value))):
+                lowered = token.strip().lower()
+                if lowered in _BROAD_SCOPES or lowered.endswith("/auth/cloud-platform"):
+                    hits.add(lowered)
+    if not hits:
+        return None
+    return Finding("MCP014", "High", "Overly broad token scope", loc,
+                   f"Requested scope(s) {sorted(hits)} grant far more than a single "
+                   "MCP server needs; a leaked or abused token inherits all of it.",
+                   "Request least-privilege, resource-scoped permissions "
+                   "(e.g. notes:read) and prefer short-lived, audience-bound tokens.")
+
+
+def check_server_security(name: str, cfg: dict[str, Any]) -> list[Finding]:
+    loc = f"server:{name}"
+    settings = _settings(cfg)
+    candidates = [_credential_in_url(loc, cfg), _auth_disabled(loc, settings), _dangerous_command(loc, cfg), _ssrf(loc, cfg, settings), _broad_scopes(loc, settings), _token_passthrough(loc, settings)]
+    return [finding for finding in candidates if finding is not None]
+
+
+def check_tool_security(tool: dict[str, Any], index: int) -> list[Finding]:
+    loc = f"tool:{tool.get('name', index)}"
+    settings = _settings(tool)
+    schema = tool.get("inputSchema") or tool.get("input_schema") or tool.get("parameters") or {}
+    candidates = [_ssrf(loc, schema, settings), _broad_scopes(loc, settings), _token_passthrough(loc, settings)]
+    return [finding for finding in candidates if finding is not None]
+
+
 # --- top level ---------------------------------------------------------------
 
 @dataclass
@@ -385,13 +618,13 @@ def audit(data: Any, source: str = "<input>") -> Report:
         for name, cfg in data["mcpServers"].items():
             report.servers.append(str(name))
             if isinstance(cfg, dict):
-                report.findings += check_server_config(str(name), cfg)
+                report.findings += check_server_config(str(name), cfg); report.findings += check_server_security(str(name), cfg)
                 nested = extract_tools(cfg)
                 profiles = []
                 for i, t in enumerate(nested):
                     report.tools.append(str(t.get("name", i)))
                     fs, p = check_tool(t, i)
-                    report.findings += fs
+                    report.findings += fs; report.findings += check_tool_security(t, i)
                     profiles.append(p)
                 report.findings += check_chains(profiles)
     tools = extract_tools(data)
@@ -400,7 +633,7 @@ def audit(data: Any, source: str = "<input>") -> Report:
         for i, t in enumerate(tools):
             report.tools.append(str(t.get("name", i)))
             fs, p = check_tool(t, i)
-            report.findings += fs
+            report.findings += fs; report.findings += check_tool_security(t, i)
             profiles.append(p)
         report.findings += check_chains(profiles)
     if not report.servers and not report.tools:

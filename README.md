@@ -110,6 +110,12 @@ write tool) reports `Critical=0 High=0 Medium=1 Low=1` and exits 0.
 | MCP007 | High | Remote server over plain HTTP |
 | MCP008 | Medium | No auth indicator for remote server |
 | MCP009 | Medium | Server with neither command nor url |
+| MCP010 | High | Credential embedded in a URL (query param or userinfo) |
+| MCP011 | High | Authentication explicitly disabled / anonymous access allowed |
+| MCP012 | Critical/High | Dangerous launch command (`curl \| sh`, inline interpreter code, `sudo`, destructive `rm`, loader env) |
+| MCP013 | Critical/High/Medium | SSRF-prone endpoint (cloud metadata, private/internal host) or disabled SSRF guard |
+| MCP014 | High | Overly broad token scope (`*`, `admin`, `repo`, `full_access`, …) |
+| MCP015 | High | Token passthrough / forwarding the caller's Authorization downstream |
 | MCP101 | Critical | Command/code execution tool |
 | MCP102 | Medium/High | Network egress tool |
 | MCP103 | High | Destructive (delete) tool |

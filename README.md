@@ -126,6 +126,7 @@ write tool) reports `Critical=0 High=0 Medium=1 Low=1` and exits 0.
 | MCP108 | Critical | Prompt-injection pattern in manifest text (description, parameter docs, defaults, …) |
 | MCP109 | Medium–Critical | Dangerous free-form parameter (`path`, `url`, `command`, …) |
 | MCP110 | High | Hidden Unicode (zero-width/bidi/tag chars) in manifest text |
+| MCP111 | High/Medium | Duplicate or near-duplicate (case/separator-only) tool names that can shadow a trusted tool |
 | MCP201 | Critical | Chain: data access + exec |
 | MCP202 | High | Chain: read + network egress (exfiltration) |
 | MCP203 | High | Chain: write + network |

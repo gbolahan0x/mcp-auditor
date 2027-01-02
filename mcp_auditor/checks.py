@@ -340,6 +340,43 @@ def check_chains(profiles: list[ToolProfile]) -> list[Finding]:
     return f
 
 
+def check_duplicate_tools(names: list[str]) -> list[Finding]:
+    """MCP111: duplicate / shadowing tool names within one manifest.
+
+    Two tools answering to the same name make dispatch ambiguous: which
+    implementation runs depends on client ordering, so a later or malicious
+    server can shadow a trusted tool (a classic tool-poisoning setup).
+    Names that differ only by case or separators (``read_file`` vs
+    ``Read-File``) are near-duplicates: humans and some clients conflate
+    them even when exact-match dispatch does not.
+    """
+    f: list[Finding] = []
+    exact: dict[str, int] = {}
+    normalized: dict[str, set[str]] = {}
+    for name in names:
+        exact[name] = exact.get(name, 0) + 1
+        key = re.sub(r"[-_.\s]", "", name.casefold())
+        if key:
+            normalized.setdefault(key, set()).add(name)
+    for name, count in sorted(exact.items()):
+        if count > 1:
+            f.append(Finding(
+                "MCP111", "High", "Duplicate tool name", f"tools.{name}",
+                f"Tool name '{name}' appears {count} times in one manifest; "
+                "dispatch is ambiguous and one definition can shadow another.",
+                "Rename so every tool name is unique; investigate which "
+                "definition a client actually invokes before trusting it."))
+    for key, variants in sorted(normalized.items()):
+        if len(variants) > 1:
+            f.append(Finding(
+                "MCP111", "Medium", "Near-duplicate tool names", "tools",
+                f"Tool names {sorted(variants)} differ only by case or "
+                "separators and are easily conflated by reviewers and clients.",
+                "Rename to clearly distinct names that do not rely on case "
+                "or punctuation to tell tools apart."))
+    return f
+
+
 # --- auth / command / SSRF / token-scope rules (MCP010-MCP015) ---------------
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
 _CREDENTIAL_PARAMS = {"token", "accesstoken", "refreshtoken", "idtoken", "apikey", "api_key", "secret", "clientsecret", "password", "passwd", "auth", "authorization", "key", "session", "sig", "signature"}
@@ -627,6 +664,8 @@ def audit(data: Any, source: str = "<input>") -> Report:
                     report.findings += fs; report.findings += check_tool_security(t, i)
                     profiles.append(p)
                 report.findings += check_chains(profiles)
+                report.findings += check_duplicate_tools(
+                    [str(t.get("name", i)) for i, t in enumerate(nested)])
     tools = extract_tools(data)
     if tools:
         profiles = []
@@ -636,6 +675,8 @@ def audit(data: Any, source: str = "<input>") -> Report:
             report.findings += fs; report.findings += check_tool_security(t, i)
             profiles.append(p)
         report.findings += check_chains(profiles)
+        report.findings += check_duplicate_tools(
+            [str(t.get("name", i)) for i, t in enumerate(tools)])
     if not report.servers and not report.tools:
         report.findings.append(Finding(
             "MCP000", "Medium", "No MCP servers or tools found", source,

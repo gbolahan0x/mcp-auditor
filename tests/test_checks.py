@@ -182,6 +182,36 @@ class SecurityRuleChecks(unittest.TestCase):
         self.assertNotIn("MCP012", ids(r))
 
 
+
+class DuplicateToolChecks(unittest.TestCase):
+    def tool(self, name):
+        return {"name": name, "description": "Look up a note by id",
+                "inputSchema": {"properties": {"id": {"type": "string",
+                                                       "pattern": "^[0-9]+$"}}}}
+
+    def test_exact_duplicate_is_high(self):
+        r = audit({"tools": [self.tool("get_note"), self.tool("get_note")]})
+        hits = [f for f in r.findings if f.check_id == "MCP111"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].severity, "High")
+        self.assertIn("appears 2 times", hits[0].detail)
+
+    def test_near_duplicate_case_and_separator_is_medium(self):
+        r = audit({"tools": [self.tool("get_note"), self.tool("Get-Note")]})
+        hits = [f for f in r.findings if f.check_id == "MCP111"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].severity, "Medium")
+
+    def test_distinct_names_not_flagged(self):
+        r = audit({"tools": [self.tool("get_note"), self.tool("list_notes")]})
+        self.assertNotIn("MCP111", ids(r))
+
+    def test_duplicate_inside_server_manifest_flagged(self):
+        r = audit({"mcpServers": {"notes": {
+            "command": "python3", "args": ["-m", "notes_server"],
+            "tools": [self.tool("get_note"), self.tool("get_note")]}}})
+        self.assertIn("MCP111", ids(r))
+
 class ExamplesAndCli(unittest.TestCase):
     def test_vulnerable_example_has_criticals(self):
         data = json.loads((EXAMPLES / "vulnerable-config.json").read_text())
